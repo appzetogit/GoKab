@@ -11,12 +11,15 @@ import { FleetVehicle } from '../models/FleetVehicle.js';
 import { PrimeCitySlot } from '../models/PrimeCitySlot.js';
 import { ServiceLocation } from '../models/ServiceLocation.js';
 import { SubscriptionTier } from '../models/SubscriptionTier.js';
+import { getEarningsSummary } from '../services/earningsService.js';
+import { getDriverFleet, listPlanDrivers } from '../services/planDriversService.js';
 import {
   DEFAULT_DRIVER_NETWORK_SETTINGS,
   getDriverNetworkSettings,
 } from '../../services/appSettingsService.js';
 import { DriverSubscription } from '../../driver/models/DriverSubscription.js';
 import { createDriver as createAdminDriver } from '../services/adminService.js';
+import { REQUEST_STEP_MODES, validateRequestSteps } from '../../services/requestSteps.js';
 import {
   applyCategoryFromSubscription,
   downgradeToLower,
@@ -74,6 +77,24 @@ export const updateNetworkSettingsController = asyncHandler(async (req, res) => 
         : !['false', '0', 'no', 'off', ''].includes(String(value).trim().toLowerCase());
     } else {
       next[key] = value;
+    }
+  }
+
+  if ('request_steps' in (req.body || {}) || 'request_steps_mode' in (req.body || {})) {
+    if (!REQUEST_STEP_MODES.includes(next.request_steps_mode)) {
+      throw new ApiError(400, 'request_steps_mode must be off, shadow or on', null, 'INVALID_REQUEST_STEPS');
+    }
+    // Turning steps off must always work, whatever is stored.
+    if ('request_steps' in req.body || next.request_steps_mode !== 'off') {
+      const plans = await SubscriptionTier.find({}).select('name is_default is_active').lean();
+      try {
+        next.request_steps = validateRequestSteps(next.request_steps, {
+          plans,
+          requireDefault: next.request_steps_mode !== 'off',
+        });
+      } catch (error) {
+        throw new ApiError(400, error.message, null, 'INVALID_REQUEST_STEPS');
+      }
     }
   }
 
@@ -268,6 +289,24 @@ export const createDriverWithPlanController = asyncHandler(async (req, res) => {
       valid_until: granted?.validUntil || null,
     },
   });
+});
+
+export const earningsSummaryController = asyncHandler(async (req, res) => {
+  const permissions = req.auth?.admin?.permissions || [];
+  if (!permissions.includes('*') && !permissions.includes('earnings.view')) {
+    throw new ApiError(403, 'You do not have permission to see earnings', null, 'FORBIDDEN');
+  }
+  res.json({ success: true, data: await getEarningsSummary({ ...req.query, exportAll: req.query.export === 'true' }) });
+});
+
+export const listPlanDriversController = asyncHandler(async (req, res) => {
+  assertNetworkAdmin(req);
+  res.json({ success: true, data: await listPlanDrivers({ ...req.query, tierId: req.params.tierId }) });
+});
+
+export const getDriverFleetController = asyncHandler(async (req, res) => {
+  assertNetworkAdmin(req);
+  res.json({ success: true, data: await getDriverFleet({ driverId: req.params.driverId }) });
 });
 
 export const listEliteDriversController = asyncHandler(async (req, res) => {
