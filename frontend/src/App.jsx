@@ -148,6 +148,7 @@ const AddDriver = lazy(() => import('./modules/driver/pages/settings/AddDriver')
 const AdminLayout = lazy(() => import('./modules/admin/components/AdminLayout'));
 const AdminLogin = lazy(() => import('./modules/admin/pages/auth/AdminLogin'));
 const AdminDashboard = lazy(() => import('./modules/admin/pages/dashboard/MainDashboard'));
+const AdminEarningsSummary = lazy(() => import('./modules/admin/pages/dashboard/Earnings'));
 const AdminEarnings = lazy(() => import('./modules/admin/pages/dashboard/AdminEarnings'));
 const AdminChat = lazy(() => import('./modules/admin/pages/operations/Chat'));
 const AdminTrips = lazy(() => import('./modules/admin/pages/operations/Trips'));
@@ -257,6 +258,9 @@ const AdminCustomizationSettings = lazy(() => import('./modules/admin/pages/sett
 const AdminTransportRideSettings = lazy(() => import('./modules/admin/pages/settings/TransportRideSettings'));
 const AdminCarpoolSettings = lazy(() => import('./modules/admin/pages/settings/CarpoolSettings'));
 const AdminRouteSettings = lazy(() => import('./modules/admin/pages/settings/RouteSettings'));
+const AdminPlanDrivers = lazy(() => import('./modules/admin/pages/drivers/PlanDrivers'));
+const AdminComplaints = lazy(() => import('./modules/admin/pages/support/Complaints'));
+const AdminRequestSteps = lazy(() => import('./modules/admin/pages/settings/RequestSteps'));
 const AdminEliteSlots = lazy(() => import('./modules/admin/pages/settings/EliteSlots'));
 const AdminEliteDrivers = lazy(() => import('./modules/admin/pages/elite/EliteDrivers'));
 const AdminEliteDriverCreate = lazy(() => import('./modules/admin/pages/elite/EliteDriverCreate'));
@@ -992,7 +996,8 @@ function App() {
               <Route path="/admin" element={<AdminLayout />}>
                 <Route index element={<Navigate to="/admin/dashboard" />} />
                 <Route path="dashboard" element={<AdminDashboard />} />
-                <Route path="earnings" element={<AdminEarnings />} />
+                <Route path="earnings" element={<AdminEarningsSummary />} />
+                <Route path="earnings/rides" element={<AdminEarnings />} />
                 <Route path="chat" element={<AdminChat />} />
                 <Route path="trips" element={<AdminTrips />} />
                 <Route path="outstation" element={<AdminOutstation />} />
@@ -1052,6 +1057,7 @@ function App() {
                   path="drivers/pending"
                   element={<AdminPendingDrivers />}
                 />
+                <Route path="drivers/by-plan" element={<AdminPlanDrivers />} />
                 <Route
                   path="drivers/subscription"
                   element={<AdminDriverSubscriptions />}
@@ -1433,6 +1439,8 @@ function App() {
                   path="settings/business/driver-routes"
                   element={<AdminRouteSettings />}
                 />
+                <Route path="complaints" element={<AdminComplaints />} />
+                <Route path="settings/business/request-steps" element={<AdminRequestSteps />} />
                 <Route
                   path="settings/business/elite-slots"
                   element={<AdminEliteSlots />}

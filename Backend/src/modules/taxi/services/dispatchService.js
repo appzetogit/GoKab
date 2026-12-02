@@ -7,12 +7,14 @@ import { Driver } from '../driver/models/Driver.js';
 import { WalletTransaction } from '../driver/models/WalletTransaction.js';
 import { applyDriverWalletAdjustment } from '../driver/services/walletService.js';
 import { matchDrivers, findZoneByPickup } from './matchingService.js';
+import { allAskedHaveRejected, plansOpenAtStep, stepTimeLeftMs } from './requestSteps.js';
+import { areRequestStepsOn, getDispatchLeadMs, getRequestSteps } from './requestStepsService.js';
 import { categoryOf, getTierPhases, phaseCategories, withoutTeamMembers } from './tierPhaseService.js';
 import {
   RIDE_LIVE_STATUS,
   RIDE_STATUS,
 } from '../constants/index.js';
-import { getRideRoom, getScheduledDispatchLeadMs, resolveSetPriceForRide } from './rideService.js';
+import { getRideRoom, resolveSetPriceForRide } from './rideService.js';
 import { releasePromoForCancelledRide } from './promoService.js';
 import { SOCKET_EVENTS } from '../socket/events.js';
 import { resolveTransportDispatchConfig } from './transportSettingsService.js';
@@ -633,6 +635,8 @@ const getDispatchState = (rideId) => {
     driverIds: Array.isArray(state.driverIds) ? state.driverIds : [],
     notifiedDriverIds: Array.isArray(state.notifiedDriverIds) ? state.notifiedDriverIds : [],
     rejectedDriverIds: Array.isArray(state.rejectedDriverIds) ? state.rejectedDriverIds : [],
+    // Request steps: the step to move to as soon as everyone asked has said no.
+    nextStepOnReject: Number.isInteger(state.nextStepOnReject) ? state.nextStepOnReject : null,
   };
 };
 
@@ -786,6 +790,29 @@ export const markDriverRejectedFromDispatch = (rideId, driverId) => {
   const rejectedDriverIds = [...new Set([...state.rejectedDriverIds, String(driverId)])];
 
   saveDispatchState(rideId, { rejectedDriverIds });
+  moveOnIfAllRejected(rideId);
+  rememberRejection(rideId, driverId).catch((error) =>
+    console.error('[requestSteps] rejection not saved:', error.message),
+  );
+};
+
+/** With steps on, a ride the driver said no to leaves their feed (customer and published rides). */
+const rememberRejection = async (rideId, driverId) => {
+  if (!mongoose.isValidObjectId(rideId) || !(await areRequestStepsOn())) return;
+  await Ride.updateOne(
+    { _id: rideId, status: RIDE_STATUS.SEARCHING },
+    { $addToSet: { requestRejectedDriverIds: driverId } },
+  );
+};
+
+const moveOnIfAllRejected = (rideId) => {
+  const state = getDispatchState(rideId);
+  if (state.nextStepOnReject === null) return;
+  if (!allAskedHaveRejected(state.notifiedDriverIds, state.rejectedDriverIds)) return;
+
+  clearDispatchTimer(rideId);
+  saveDispatchState(rideId, { timer: null, nextStepOnReject: null });
+  scheduleNextAttempt(rideId, state.nextStepOnReject, 0);
 };
 
 const closeRideAsUnmatched = async (rideId) => {
@@ -1263,7 +1290,7 @@ const dispatchTierPhase = async ({ ride, rideId, phaseIndex, phases, dispatchCon
 
   await Ride.updateOne(
     { _id: rideId, status: RIDE_STATUS.SEARCHING },
-    { $set: { tierPhaseIndex: phaseIndex, ...(phaseIndex === 0 ? { dispatchStartedAt: new Date() } : {}) } },
+    { $set: { tierPhaseIndex: phaseIndex, requestSteps: null, ...(phaseIndex === 0 ? { dispatchStartedAt: new Date() } : {}) } },
   );
 
   const { zone, drivers, searchRadiusMeters } = await matchDrivers(ride.pickupLocation.coordinates, {
@@ -1292,6 +1319,7 @@ const dispatchTierPhase = async ({ ride, rideId, phaseIndex, phases, dispatchCon
 
   saveDispatchState(rideId, {
     radiusIndex: phaseIndex,
+    nextStepOnReject: null,
     driverIds: nextNotifiedDriverIds,
     notifiedDriverIds: nextNotifiedDriverIds,
     timer: null,
@@ -1351,6 +1379,171 @@ const dispatchTierPhase = async ({ ride, rideId, phaseIndex, phases, dispatchCon
   scheduleNextAttempt(rideId, phaseIndex + 1, waitMs);
 };
 
+const scheduleUnmatchedClose = (rideId, waitMs) => {
+  const timer = setTimeout(() => {
+    closeRideAsUnmatched(rideId)
+      .catch((error) => console.error('Failed to mark ride unmatched', error))
+      .finally(() => stopDispatchFlow(rideId));
+  }, waitMs);
+  saveDispatchState(rideId, { timer });
+};
+
+const matchDriversForStep = (ride, { planIds, radiusKm, excludeDriverIds = [], onlyDriverId = null }) =>
+  matchDrivers(ride.pickupLocation.coordinates, {
+    maxDistance: radiusKm * 1000,
+    vehicleTypeId: ride.vehicleTypeId,
+    vehicleTypeIds: getDispatchVehicleTypeIds(ride),
+    rideModuleCode: getRideModuleCode(ride),
+    paymentMethod: ride.paymentMethod,
+    dropCoords: ride.dropLocation?.coordinates || null,
+    step: { planIds, excludeDriverIds, onlyDriverId },
+  });
+
+/**
+ * One admin-made request step: every eligible driver of its plans is asked at
+ * once. A step with nobody to ask passes to the next at once, and so does one
+ * where everybody says no. After the last step the ride stays open (feed) until
+ * the search expiry, counted from when the search started.
+ */
+const dispatchRequestStep = async ({ ride, rideId, stepIndex, steps, defaultRadiusKm, dispatchConfig }) => {
+  const step = steps[stepIndex];
+  const radiusKm = step.radius_km || defaultRadiusKm || dispatchConfig.baseDistanceMeters / 1000;
+  const startedAt = stepIndex === 0 || !ride.dispatchStartedAt ? new Date() : ride.dispatchStartedAt;
+  const dispatchState = getDispatchState(rideId);
+  saveDispatchState(rideId, { nextStepOnReject: null });
+
+  await Ride.updateOne(
+    { _id: rideId, status: RIDE_STATUS.SEARCHING },
+    {
+      $set: {
+        tierPhaseIndex: stepIndex,
+        requestSteps: steps,
+        requestStepStartedAt: new Date(),
+        dispatchStartedAt: startedAt,
+        ...(stepIndex === 0
+          ? { requestAskedDriverIds: [], requestRejectedDriverIds: dispatchState.rejectedDriverIds }
+          : {}),
+      },
+    },
+  );
+  // A ride booked for later only reaches the feed now.
+  if (stepIndex === 0 && ride.scheduledAt) emitCustomerFeedEvent(ride, 'feed:customer:new');
+
+  const { zone, drivers } = await matchDriversForStep(ride, {
+    planIds: step.plan_ids,
+    radiusKm,
+    excludeDriverIds: [...dispatchState.notifiedDriverIds, ...dispatchState.rejectedDriverIds],
+  });
+  const targetDrivers = await withoutTeamMembers(drivers);
+
+  // Read again: a driver may have said no while matching ran.
+  const asked = getDispatchState(rideId).notifiedDriverIds;
+  const notifiedDriverIds = [...new Set([...asked, ...targetDrivers.map((driver) => String(driver._id))])];
+  saveDispatchState(rideId, {
+    radiusIndex: stepIndex,
+    driverIds: notifiedDriverIds,
+    notifiedDriverIds,
+    timer: null,
+  });
+
+  if (targetDrivers.length) {
+    await Ride.updateOne(
+      { _id: rideId },
+      { $addToSet: { requestAskedDriverIds: { $each: targetDrivers.map((driver) => driver._id) } } },
+    );
+    await emitRideRequestToDrivers({
+      ride,
+      targetDrivers,
+      zone,
+      effectiveRadius: Math.round(radiusKm * 1000),
+      dispatchVehicleTypeIds: getDispatchVehicleTypeIds(ride),
+      // The card rings for a minute at most; the ride stays on the feed after that.
+      dispatchConfig: { ...dispatchConfig, dispatchType: 'broadcast', retryWindowSeconds: 60, maxAttempts: steps.length },
+      attemptIndex: stepIndex,
+    });
+  }
+
+  emitToRoom(getUserRoom(ride.userId), 'rideSearchUpdate', {
+    rideId: String(ride._id),
+    status: ride.status,
+    radius: Math.round(radiusKm * 1000),
+    dispatchType: 'broadcast',
+    attempt: stepIndex + 1,
+    maxAttempts: steps.length,
+    matchedDrivers: targetDrivers.length,
+    totalNotifiedDrivers: notifiedDriverIds.length,
+    maxSearchSeconds: Math.round(dispatchConfig.searchExpiryMs / 1000),
+  });
+
+  // Taken, cancelled or restarted while the requests went out: start no timer for it.
+  const stillSearching = await Ride.exists({ _id: rideId, status: RIDE_STATUS.SEARCHING });
+  if (!stillSearching) {
+    closeDriverRequestWindow(rideId, targetDrivers.map((driver) => driver._id));
+    stopDispatchFlow(rideId);
+    return;
+  }
+
+  if (stepIndex >= steps.length - 1) {
+    const leftMs = dispatchConfig.searchExpiryMs - (Date.now() - new Date(startedAt).getTime());
+    scheduleUnmatchedClose(rideId, Math.max(leftMs, step.minutes * 60 * 1000));
+    return;
+  }
+
+  scheduleNextAttempt(rideId, stepIndex + 1, targetDrivers.length ? step.minutes * 60 * 1000 : 0);
+  if (targetDrivers.length) {
+    saveDispatchState(rideId, { nextStepOnReject: stepIndex + 1 });
+    moveOnIfAllRejected(rideId);
+  }
+};
+
+/** Sends this attempt by request steps. False = the earlier phases should handle it. */
+const tryRequestSteps = async ({ ride, rideId, attemptIndex, dispatchConfig }) => {
+  if (String(ride.bookingMode || 'normal') !== 'normal') return false;
+  try {
+    const { mode, steps, radiusKm } = await getRequestSteps(getRideModuleCode(ride));
+
+    if (mode === 'shadow' && attemptIndex === 0) {
+      logShadowSteps({ ride, steps, radiusKm, dispatchConfig }).catch((error) =>
+        console.error('[requestSteps] shadow failed:', error.message),
+      );
+    }
+    if (mode !== 'on') return false;
+
+    // A search keeps the way it started in; one begun by the phases stays there.
+    const running = attemptIndex === 0 ? steps : ride.requestSteps;
+    if (!running?.length) return false;
+
+    await dispatchRequestStep({
+      ride,
+      rideId,
+      stepIndex: Math.min(attemptIndex, running.length - 1),
+      steps: running,
+      defaultRadiusKm: radiusKm,
+      dispatchConfig,
+    });
+    return true;
+  } catch (error) {
+    console.error(`[requestSteps] ride ${rideId} falls back to plan phases:`, error);
+    saveDispatchState(rideId, { nextStepOnReject: null });
+    await Ride.updateOne({ _id: rideId }, { $set: { requestSteps: null } });
+    return false;
+  }
+};
+
+const logShadowSteps = async ({ ride, steps, radiusKm, dispatchConfig }) => {
+  const asked = [];
+  for (const [index, step] of steps.entries()) {
+    const { drivers } = await matchDriversForStep(ride, {
+      planIds: step.plan_ids,
+      radiusKm: step.radius_km || radiusKm || dispatchConfig.baseDistanceMeters / 1000,
+      excludeDriverIds: asked,
+    });
+    const ids = (await withoutTeamMembers(drivers)).map((driver) => String(driver._id));
+    asked.push(...ids);
+    console.log(`[requestSteps:shadow] ride=${ride._id} step=${index + 1}/${steps.length} would ask ${ids.length}: ${ids.join(',')}`);
+  }
+};
+
 const dispatchAttempt = async (rideId, attemptIndex = 0) => {
   const ride = await Ride.findById(rideId).populate('userId', 'name phone countryCode');
 
@@ -1361,9 +1554,13 @@ const dispatchAttempt = async (rideId, attemptIndex = 0) => {
 
   try {
     const dispatchConfig = await resolveTransportDispatchConfig();
+    if (await tryRequestSteps({ ride, rideId, attemptIndex, dispatchConfig })) return;
+
     const tierPhases = String(ride.bookingMode || 'normal') === 'normal' ? await getTierPhases() : null;
     if (tierPhases) {
-      await dispatchTierPhase({ ride, rideId, phaseIndex: attemptIndex, phases: tierPhases, dispatchConfig });
+      // A search handed over from request steps can be past the last phase.
+      const phaseIndex = Math.min(attemptIndex, tierPhases.length - 1);
+      await dispatchTierPhase({ ride, rideId, phaseIndex, phases: tierPhases, dispatchConfig });
       return;
     }
     const radius = getAttemptRadiusMeters(
@@ -1481,11 +1678,13 @@ export const emitCustomerFeedEvent = (ride, event, extra = {}) => {
 export const startDispatchFlow = async (ride) => {
   stopDispatchFlow(ride._id);
 
-  emitCustomerFeedEvent(ride, 'feed:customer:new');
-
   const scheduledAt = ride?.scheduledAt ? new Date(ride.scheduledAt) : null;
+  // With steps on, a ride booked for later stays off the feed until its search starts.
+  if (!scheduledAt || String(ride.bookingMode || 'normal') !== 'normal' || !(await areRequestStepsOn())) {
+    emitCustomerFeedEvent(ride, 'feed:customer:new');
+  }
   // Offered to drivers ahead of the pickup time (admin lead time, 60 min by default).
-  const leadMs = scheduledAt ? await getScheduledDispatchLeadMs() : 0;
+  const leadMs = scheduledAt ? await getDispatchLeadMs(ride) : 0;
   const delayMs = scheduledAt ? scheduledAt.getTime() - leadMs - Date.now() : 0;
   const bookingMode = String(ride?.bookingMode || 'normal').trim().toLowerCase();
   const shouldDispatchImmediately = bookingMode === 'bidding';
@@ -1522,10 +1721,55 @@ export const restoreScheduledDispatches = async () => {
     liveStatus: RIDE_LIVE_STATUS.SEARCHING,
     scheduledAt: { $ne: null },
     'carpool.role': { $ne: 'member' },
-  }).select('_id scheduledAt');
+  }).select('_id scheduledAt serviceType requestSteps bookingMode');
+
+  const stepsOn = await areRequestStepsOn();
+  for (const ride of rides) {
+    if (stepsOn && ride.requestSteps?.length) continue; // resumed below, where it was
+    await startDispatchFlow(ride);
+  }
+  if (stepsOn) await resumeRequestSteps();
+};
+
+/** After a restart: searches sent by request steps go on from the step they were in, nobody is rung twice. */
+const resumeRequestSteps = async () => {
+  const rides = await Ride.find({
+    status: RIDE_STATUS.SEARCHING,
+    liveStatus: RIDE_LIVE_STATUS.SEARCHING,
+    'requestSteps.0': { $exists: true },
+    'carpool.role': { $ne: 'member' },
+  })
+    .select('requestSteps tierPhaseIndex requestStepStartedAt dispatchStartedAt requestAskedDriverIds requestRejectedDriverIds')
+    .lean();
+  const { searchExpiryMs } = await resolveTransportDispatchConfig();
 
   for (const ride of rides) {
-    await startDispatchFlow(ride);
+    try {
+      const rideId = String(ride._id);
+      const index = Math.min(Math.max(0, Number(ride.tierPhaseIndex) || 0), ride.requestSteps.length - 1);
+      const asked = (ride.requestAskedDriverIds || []).map(String);
+      saveDispatchState(rideId, {
+        radiusIndex: index,
+        driverIds: asked,
+        notifiedDriverIds: asked,
+        rejectedDriverIds: (ride.requestRejectedDriverIds || []).map(String),
+      });
+
+      const stepLeftMs = stepTimeLeftMs(ride.requestSteps[index], ride.requestStepStartedAt);
+      if (index < ride.requestSteps.length - 1) {
+        scheduleNextAttempt(rideId, index + 1, stepLeftMs);
+        if (asked.length) {
+          saveDispatchState(rideId, { nextStepOnReject: index + 1 });
+          moveOnIfAllRejected(rideId);
+        }
+        continue;
+      }
+
+      const searchLeftMs = new Date(ride.dispatchStartedAt || 0).getTime() + searchExpiryMs - Date.now();
+      scheduleUnmatchedClose(rideId, Math.max(searchLeftMs, stepLeftMs, 60 * 1000));
+    } catch (error) {
+      console.error(`[requestSteps] ride ${ride._id} not resumed:`, error);
+    }
   }
 };
 
@@ -1557,6 +1801,36 @@ export const notifyLateAvailableDriver = async (driverId) => {
       dispatchState.notifiedDriverIds.includes(driverKey) ||
       dispatchState.rejectedDriverIds.includes(driverKey)
     ) {
+      continue;
+    }
+
+    if (ride.requestSteps?.length && (await areRequestStepsOn())) {
+      if ((await withoutTeamMembers([driver])).length === 0) continue;
+      const { radiusKm } = await getRequestSteps(getRideModuleCode(ride));
+      const stepIndex = Math.max(0, Number(ride.tierPhaseIndex) || 0);
+      const config = await resolveTransportDispatchConfig();
+      const km = ride.requestSteps[stepIndex]?.radius_km || radiusKm || config.baseDistanceMeters / 1000;
+      const { zone, drivers } = await matchDriversForStep(ride, {
+        planIds: plansOpenAtStep(ride.requestSteps, stepIndex),
+        radiusKm: km,
+        onlyDriverId: driverKey,
+      });
+      // Checked again after the waits above: two position updates must not ring twice.
+      const latest = getDispatchState(rideId);
+      if (!drivers.length || !activeDispatches.has(rideId) || latest.notifiedDriverIds.includes(driverKey)) continue;
+
+      const notifiedDriverIds = [...latest.notifiedDriverIds, driverKey];
+      saveDispatchState(rideId, { driverIds: notifiedDriverIds, notifiedDriverIds });
+      await Ride.updateOne({ _id: rideId }, { $addToSet: { requestAskedDriverIds: driver._id } });
+      await emitRideRequestToDrivers({
+        ride,
+        targetDrivers: drivers,
+        zone,
+        effectiveRadius: Math.round(km * 1000),
+        dispatchVehicleTypeIds: getDispatchVehicleTypeIds(ride),
+        dispatchConfig: { ...config, dispatchType: 'broadcast', retryWindowSeconds: 60, maxAttempts: ride.requestSteps.length },
+        attemptIndex: stepIndex,
+      });
       continue;
     }
 
