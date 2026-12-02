@@ -218,18 +218,17 @@ const formatAdminNotificationLocation = (value, fallback) => {
 };
 
 const resolvePageTitle = (pathname, sections, appName) => {
-  const findLabel = (items = []) => {
+  // The closest match wins: /admin/drivers also matches every page under it.
+  let best = null;
+  const visit = (items = []) => {
     for (const item of items) {
-      if (item.path && pathMatches(pathname, item.path)) return item.label;
-      if (item.subItems) {
-        const nested = findLabel(item.subItems);
-        if (nested) return nested;
-      }
+      if (item.path && pathMatches(pathname, item.path) && (!best || item.path.length > best.path.length)) best = item;
+      if (item.subItems) visit(item.subItems);
     }
-    return null;
   };
+  visit(flattenItems(sections));
 
-  const label = findLabel(flattenItems(sections));
+  const label = best?.label;
   if (label) return label;
   if (pathname.includes('/owners')) return 'Owner Management';
   if (pathname.includes('/fleet')) return 'Vehicles';
@@ -1179,6 +1178,8 @@ const AdminLayout = () => {
               { label: 'Driver Bulk Upload', path: '/admin/drivers/bulk-upload', permission: 'drivers.view' },
               { label: 'Delete Request Drivers', path: '/admin/drivers/delete-requests', permission: 'drivers.view' },
               { label: 'Driver Plans (Subscription)', path: '/admin/drivers/subscription', permission: 'drivers.view' },
+              { label: 'Drivers by Plan', path: '/admin/drivers/by-plan', permission: 'driver_network.view' },
+              { label: 'Request Steps', path: '/admin/settings/business/request-steps', permission: 'driver_network.view' },
               {
                 label: 'Wallet and Payouts',
                 subItems: [
@@ -1282,6 +1283,7 @@ const AdminLayout = () => {
             label: 'Help and Support',
             subItems: [
               { label: 'Chat', path: '/admin/chat', permission: 'chat.view' },
+              { label: 'Complaints', path: '/admin/complaints', permission: 'support.view' },
               { label: 'Support Tickets', path: '/admin/support/tickets', permission: 'support.view' },
               { label: 'Ticket Title', path: '/admin/support/ticket-title', permission: 'support.view' },
             ],
