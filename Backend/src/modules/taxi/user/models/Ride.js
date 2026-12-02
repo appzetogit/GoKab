@@ -753,6 +753,13 @@ const rideSchema = new mongoose.Schema(
         type: Date,
         default: null,
       },
+      // When the customer was told who their driver is (push / SMS with the OTP).
+      // null = held until the assigned driver confirms; until then the customer's
+      // app hides the driver and OTP. No default on purpose: rides from before
+      // this field existed read as undefined and are shown as they always were.
+      customer_confirmed_at: {
+        type: Date,
+      },
       // The vehicle this ride runs with, chosen when it is assigned (the
       // driver's own, one of the organisation's fleet vehicles, or a custom
       // one). A per-ride copy: the driver's profile is never changed, and the
