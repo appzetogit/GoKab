@@ -1,6 +1,7 @@
 import { Driver } from '../driver/models/Driver.js';
 import { Owner } from '../admin/models/Owner.js';
 import { User } from '../user/models/User.js';
+import { Ride } from '../user/models/Ride.js';
 import { sendPushNotificationToEntities } from './pushNotificationService.js';
 import { resolveRideVehicle } from '../driver/services/rideVehicleService.js';
 import {
@@ -87,11 +88,8 @@ const notifyOfflineCustomerBySms = async (ride, context) => {
   if (!phone) return { sent: false, reason: 'no-phone' };
 
   try {
-    // NOTE: `sendOtpSms` builds its own DLT-approved OTP template and ignores
-    // any custom text, so the offline customer currently receives the ride OTP
-    // only — not the organisation, driver and pickup details. Sending those
-    // needs a second approved DLT template registered with the provider; until
-    // that exists, delivering the OTP is better than delivering nothing.
+    // Fallback only: used when the ride-confirmed SMS was rejected. `sendOtpSms`
+    // uses the OTP template, so this carries the ride OTP and nothing else.
     const { sendOtpSms } = await import('./smsService.js');
     await sendOtpSms({ phone, otp: safe(ride.otp), purpose: 'network_ride_assignment' });
     return { sent: true, detailsIncluded: false };
@@ -102,13 +100,51 @@ const notifyOfflineCustomerBySms = async (ride, context) => {
 };
 
 /**
- * Tells everyone who needs to know that a driver-created ride now has a driver:
- * the customer (org + owner + driver + OTP), the driver (pickup + who assigned
- * it), and the organisation's live board.
+ * Whether the customer must wait for the assigned driver to confirm before
+ * being told who is coming. Only a ride the owner handed to someone else (a
+ * fleet driver or a saved contact) waits: taking a ride from the feed, or having
+ * a request approved, is the driver's own yes, and an owner driving it
+ * themselves has nobody to confirm.
  */
-export const notifyNetworkAssignment = async (ride) => {
-  const context = await buildNetworkRideContext(ride);
+export const customerWaitsForDriverConfirm = (ride) =>
+  ride?.origin === 'driver_created' &&
+  ride?.assignment?.mode === 'direct_assign' &&
+  ride?.assignment?.target_type !== 'self' &&
+  Boolean(ride?.driverId) &&
+  String(ride.driverId?._id || ride.driverId) !== String(ride.created_by_driver_id || '');
 
+/**
+ * True while the customer's app should not show the driver and OTP yet: the
+ * driver has not confirmed and the customer was not told. Rides from before
+ * `customer_confirmed_at` existed (undefined) are shown as before.
+ */
+export const isAwaitingDriverConfirm = (ride) =>
+  ride?.origin === 'driver_created' &&
+  Boolean(ride?.driverId) &&
+  ride?.assignment?.customer_confirmed_at === null &&
+  !ride?.assignment?.acknowledged_at;
+
+/**
+ * Tells the customer their ride is confirmed: who booked it, the driver, the
+ * vehicle and the OTP (app push + in-app event, or SMS without the app). Sent
+ * once per driver: the claim on `customer_confirmed_at` stops a repeat confirm,
+ * or a confirm racing "Go to pickup", from texting the customer twice.
+ */
+export const notifyCustomerRideConfirmed = async (ride, context = null) => {
+  const driverId = ride?.driverId?._id || ride?.driverId;
+  if (!driverId) return false;
+  const claimed = await Ride.findOneAndUpdate(
+    { _id: ride._id, driverId, 'assignment.customer_confirmed_at': null },
+    { $set: { 'assignment.customer_confirmed_at': new Date() } },
+    { new: true },
+  );
+  if (!claimed) return false;
+
+  await sendCustomerConfirmation(claimed, context || (await buildNetworkRideContext(claimed)));
+  return true;
+};
+
+const sendCustomerConfirmation = async (ride, context) => {
   const customerPayload = {
     rideId: String(ride._id),
     status: ride.status,
@@ -147,10 +183,37 @@ export const notifyNetworkAssignment = async (ride) => {
     ).catch(() => {});
     await notifyCustomer(ride, 'assigned');
   } else {
-    // No app account: a text with the driver, the OTP and a tracking link (the plain
-    // OTP SMS below stays as the fallback while the full text has no approved template).
-    await notifyCustomer(ride, 'assigned');
-    await notifyOfflineCustomerBySms(ride, context);
+    // No app account: the ride-confirmed SMS (who booked it, driver, OTP, tracking
+    // link). If the provider rejects it, the plain OTP SMS still gets the OTP through.
+    const confirmed = await notifyCustomer(ride, 'assigned').catch((error) => {
+      console.error('[networkNotification] ride confirmed SMS failed:', error.message);
+      return { sent: false };
+    });
+    if (!confirmed?.sent) await notifyOfflineCustomerBySms(ride, context);
+  }
+};
+
+/**
+ * Tells everyone who needs to know that a driver-created ride now has a driver:
+ * the driver (pickup + who assigned it), the organisation's live board, and the
+ * customer (org + owner + driver + OTP). The customer is told now only when the
+ * driver already said yes (feed claim, approved request, owner driving it);
+ * otherwise that waits for the driver's confirm (acknowledgeAssignment).
+ */
+export const notifyNetworkAssignment = async (ride) => {
+  const context = await buildNetworkRideContext(ride);
+
+  // A new driver on the ride: whatever the customer was told about an earlier
+  // driver no longer counts.
+  if (ride.driverId) {
+    await Ride.updateOne(
+      { _id: ride._id, driverId: ride.driverId?._id || ride.driverId },
+      { $set: { 'assignment.customer_confirmed_at': null } },
+    );
+    if (ride.assignment) ride.assignment.customer_confirmed_at = null;
+  }
+  if (!customerWaitsForDriverConfirm(ride) || ride.assignment?.acknowledged_at) {
+    await notifyCustomerRideConfirmed(ride, context);
   }
 
   if (ride.driverId) {

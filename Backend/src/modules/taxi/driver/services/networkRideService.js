@@ -18,6 +18,7 @@ import {
   notifyAssignmentAcknowledged,
   notifyAssignmentRejected,
   notifyAssignmentRemoved,
+  notifyCustomerRideConfirmed,
   notifyNetworkAssignment,
   notifyNetworkRideCancelled,
 } from '../../services/networkNotificationService.js';
@@ -982,6 +983,10 @@ export const acknowledgeAssignment = async ({ driverId, rideId }) => {
   }
 
   await notifyAssignmentAcknowledged({ ride: updated, driver });
+  // The driver said yes: now the customer is told who is coming, with the OTP.
+  await notifyCustomerRideConfirmed(updated).catch((error) =>
+    console.error('[networkRide] customer confirmation failed:', error.message),
+  );
 
   return serializeForAssignedDriver(updated, driver);
 };
