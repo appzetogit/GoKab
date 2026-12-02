@@ -401,6 +401,7 @@ export const getRideById = async (req, res) => {
       delete data.messages;
     }
     if (roundTrip) data.round_trip = roundTrip;
+    await hideDriverUntilConfirmed(data, ride, req.auth.role);
     res.json({ success: true, data });
     return;
   }
@@ -416,6 +417,22 @@ export const getRideById = async (req, res) => {
     success: true,
     data: ride,
   });
+};
+
+/**
+ * The customer of a ride the owner handed to a driver who has not confirmed yet
+ * sees "waiting for the driver to confirm": no driver, vehicle or OTP. They get
+ * all of it (push / SMS) the moment the driver confirms.
+ */
+const hideDriverUntilConfirmed = async (data, ride, role) => {
+  if (role !== 'user' || ride?.origin !== 'driver_created') return data;
+  const { isAwaitingDriverConfirm } = await import('../../services/networkNotificationService.js');
+  if (!isAwaitingDriverConfirm(ride)) return data;
+  for (const key of ['driverId', 'driver', 'otp', 'vehicle', 'messages']) {
+    if (key in data) data[key] = key === 'messages' ? [] : key === 'otp' ? '' : null;
+  }
+  data.awaiting_driver_confirmation = true;
+  return data;
 };
 
 export const getMyActiveRide = async (req, res) => {
@@ -446,6 +463,7 @@ export const getMyActiveRide = async (req, res) => {
     data.vehicle = resolveRideVehicle(ride, ride.driverId?._id ? ride.driverId : null);
   }
 
+  await hideDriverUntilConfirmed(data, ride, req.auth.role);
   res.json({ success: true, data });
 };
 

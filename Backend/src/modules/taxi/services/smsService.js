@@ -268,6 +268,110 @@ export const sendCustomText = async ({ phone, text }) => {
   return { delivered: isSuccessfulProviderResponse(response, body) };
 };
 
+// DLT-approved "ride confirmed" template for a customer without the app (sender
+// BDGADA, template 1077075360007133103). The text must match it exactly,
+// including the trailing " - GOKAB-BDGADA", or the provider rejects it.
+// ##var##1 = who booked it, ##var##2 = driver, ##var##3 = OTP and tracking link.
+const RIDE_CONFIRMED_TEMPLATE_TEXT =
+  'Your GoKab ride with ##var## is confirmed. Driver: ##var##. OTP and tracking: ##var## - GOKAB-BDGADA';
+const DEFAULT_RIDE_CONFIRMED_TEMPLATE_ID = '1077075360007133103';
+const DEFAULT_RIDE_CONFIRMED_SENDER_ID = 'BDGADA';
+const DEFAULT_RIDE_CONFIRMED_CHANNEL = 'Trans';
+// Operators reject a message whose ##var## value is longer than 30 characters.
+const DLT_VAR_MAX = 30;
+
+/**
+ * SMS India Hub often ignores the login fields in a form body and answers
+ * "login details cannot be blank"; the same fields in the query string work.
+ * Same order as sendOtpSms: form body, then POST query string, then GET.
+ */
+const postWithQueryFallback = async (payload) => {
+  const headers = { Accept: 'application/json, text/plain;q=0.9, */*;q=0.8' };
+  const queryUrl = `${SMS_INDIA_HUB_ENDPOINT}?${payload.toString()}`;
+  const attempts = [
+    () => fetch(SMS_INDIA_HUB_ENDPOINT, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: payload.toString(),
+    }),
+    () => fetch(queryUrl, { method: 'POST', headers }),
+    () => fetch(queryUrl, { method: 'GET', headers }),
+  ];
+
+  let last = null;
+  for (const attempt of attempts) {
+    const response = await attempt();
+    const body = (await response.text()).trim();
+    last = { response, body };
+    if (isSuccessfulProviderResponse(response, body) || !isAuthParsingError(response, body)) break;
+  }
+  return last;
+};
+
+// On DLT the template's variables are {#alphanumeric#}: letters, digits and
+// spaces only. A "&", "." or "-" in a business or driver name gets the whole
+// message blocked by the operator (the provider still answers "Done").
+const fitVar = (value) =>
+  String(value ?? '')
+    .replace(/[^A-Za-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, DLT_VAR_MAX)
+    .trim();
+
+/**
+ * Texts a customer who has no GoKab account that their ride is confirmed: who
+ * booked it, the driver, the OTP and the tracking link. Never throws; returns
+ * { delivered } so the caller can fall back to the plain OTP SMS.
+ */
+export const sendRideConfirmedSms = async ({ phone, bookedBy, driver, otpAndTracking }) => {
+  try {
+    if (isTruthy(env.sms.useDefaultOtp)) return { delivered: false, reason: 'default-otp-mode' };
+
+    const config = getSmsIndiaHubConfig();
+    const normalizedPhone = normalizeIndianPhone(phone);
+    if (!/^91\d{10}$/.test(normalizedPhone)) return { delivered: false, reason: 'bad-phone' };
+    if (!config.apiKey && !(config.user && config.password)) return { delivered: false, reason: 'not-configured' };
+
+    const text = RIDE_CONFIRMED_TEMPLATE_TEXT
+      .replace('##var##', fitVar(bookedBy) || 'GoKab')
+      .replace('##var##', fitVar(driver) || 'assigned')
+      // The tracking link is not cut: a cut link is useless.
+      .replace('##var##', String(otpAndTracking ?? '').trim());
+
+    const payload = new URLSearchParams({
+      senderid: readValue(process.env.SMS_RIDE_CONFIRMED_SENDER_ID, DEFAULT_RIDE_CONFIRMED_SENDER_ID),
+      // BDGADA must be a Transactional sender on SMS India Hub: a Promotional one is
+      // accepted but never delivered (DND / promo header blocking). While it is not
+      // Transactional the provider answers "senderid not valid" and the plain OTP SMS goes instead.
+      // SMS_RIDE_CONFIRMED_CHANNEL can override it.
+      channel: readValue(process.env.SMS_RIDE_CONFIRMED_CHANNEL, DEFAULT_RIDE_CONFIRMED_CHANNEL),
+      DCS: '0',
+      flashsms: '0',
+      number: normalizedPhone,
+      text,
+      DLTTemplateId: readValue(process.env.SMS_RIDE_CONFIRMED_TEMPLATE_ID, DEFAULT_RIDE_CONFIRMED_TEMPLATE_ID),
+    });
+    if (config.entityId) {
+      payload.set('PEID', config.entityId);
+      payload.set('EntityId', config.entityId);
+    }
+    if (config.apiKey) payload.set('APIKey', config.apiKey);
+    else {
+      payload.set('user', config.user);
+      payload.set('password', config.password);
+    }
+
+    const { response, body } = await postWithQueryFallback(payload);
+    const delivered = isSuccessfulProviderResponse(response, body);
+    if (!delivered) console.error('[smsService] ride confirmed SMS rejected:', body || response.statusText);
+    return { delivered };
+  } catch (error) {
+    console.error('[smsService] ride confirmed SMS failed:', error.message);
+    return { delivered: false, reason: error.message };
+  }
+};
+
 export const sendOtpSms = async ({ phone, otp, purpose = 'otp' }) => {
   // Skipping delivery is only safe when the OTP is the configured static code;
   // otherwise a random OTP would be generated that nobody ever receives.

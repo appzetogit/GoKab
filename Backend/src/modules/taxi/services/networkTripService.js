@@ -74,7 +74,23 @@ const loadDriverInfo = async (ride) => {
     name: safe(driver?.name, 'Your driver'),
     phone: safe(driver?.phone),
     vehicle: [label, number].filter(Boolean).join(' '),
+    vehicleNumber: number,
   };
+};
+
+/**
+ * The "Driver: ##var##" value of the ride-confirmed SMS: name, phone and vehicle
+ * number in 30 characters (the DLT limit). The name gives way first, then the
+ * vehicle number; the phone always stays.
+ */
+const driverSmsVar = (driver) => {
+  const max = 30;
+  const phone = safe(driver.phone);
+  const number = safe(driver.vehicleNumber).replace(/\s+/g, '');
+  const tail = [phone, number].filter(Boolean).join(' ');
+  const room = max - tail.length - 1;
+  if (room >= 3) return `${safe(driver.name).slice(0, room).trim()} ${tail}`.trim();
+  return `${safe(driver.name).slice(0, max - phone.length - 1).trim()} ${phone}`.trim();
 };
 
 const buildText = ({ kind, ride, publisher, driver, link }) => {
@@ -145,8 +161,33 @@ export const notifyCustomer = async (ride, kind) => {
     return;
   }
 
+  const phone = safe(ride.offline_customer?.phone);
+
+  // "Ride confirmed" has its own DLT-approved template; the other texts have
+  // none yet, so they go through sendCustomerMessage (sent only once a template
+  // for them is configured).
+  if (kind === 'assigned') {
+    if (!phone) return { sent: false };
+    const { sendRideConfirmedSms } = await import('./smsService.js');
+    const result = await sendRideConfirmedSms({
+      phone,
+      bookedBy: publisher.businessName,
+      driver: driverSmsVar(driver),
+      // The approved template's variables are {#alphanumeric#}, so a URL in them
+      // gets the SMS blocked. Until a template with a {#url#} variable is
+      // approved, the SMS carries only the OTP; SMS_RIDE_CONFIRMED_INCLUDE_LINK=true
+      // puts the tracking link back.
+      otpAndTracking: ['1', 'true', 'yes', 'on'].includes(
+        String(process.env.SMS_RIDE_CONFIRMED_INCLUDE_LINK || '').trim().toLowerCase(),
+      )
+        ? `${safe(ride.otp)} ${link}`.trim()
+        : safe(ride.otp),
+    });
+    return { sent: Boolean(result?.delivered) };
+  }
+
   const text = buildText({ kind, ride, publisher, driver, link });
-  await sendCustomerMessage({ phone: safe(ride.offline_customer?.phone), text, kind });
+  return sendCustomerMessage({ phone, text, kind });
 };
 
 const PUBLISHER_COPY = {
@@ -190,6 +231,25 @@ export const notifyPublisher = async (ride, kind) => {
 };
 
 /**
+ * A driver who moves the ride forward (Go to pickup, arrived, started) without
+ * tapping Confirm has taken the job all the same: confirm it for them, which
+ * tells the owner and the customer (driver + OTP). Never throws.
+ */
+const autoConfirmForCustomer = async (ride, step) => {
+  try {
+    const { customerWaitsForDriverConfirm } = await import('./networkNotificationService.js');
+    if (!customerWaitsForDriverConfirm(ride) || ride.assignment?.acknowledged_at) return;
+    const { acknowledgeAssignment } = await import('../driver/services/networkRideService.js');
+    await acknowledgeAssignment({
+      driverId: String(ride.driverId?._id || ride.driverId),
+      rideId: String(ride._id),
+    });
+  } catch (error) {
+    console.error(`[networkTrip] auto-confirm (${step}) failed:`, error.message);
+  }
+};
+
+/**
  * Called after the driver's status changes (arrived / started / completed) on a
  * driver-created ride. App customers are already pushed by the rider status
  * pushes; a customer without the app gets the text.
@@ -206,6 +266,9 @@ export const onNetworkRideStatus = async (ride, nextStatus) => {
           : '';
   if (!kind) return;
 
+  // Reaching the pickup (or starting) without ever tapping Confirm still means
+  // the driver took the job, and the customer needs the OTP before the start.
+  await autoConfirmForCustomer(ride, kind);
   await notifyPublisher(ride, kind);
   if (!ride.userId && (kind === 'arrived' || kind === 'completed')) await notifyCustomer(ride, kind);
 };
@@ -230,6 +293,11 @@ export const markDriverEnRoute = async ({ rideId, driverId }) => {
   }
 
   if (ride.enRouteAt) return ride;
+
+  // Heading to the pickup is a yes even without the Confirm tap: confirm it now,
+  // so the owner and the customer (driver + OTP) hear before "on the way".
+  await autoConfirmForCustomer(ride, 'on the way');
+
   ride.enRouteAt = new Date();
   await ride.save();
 
